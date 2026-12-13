@@ -1,0 +1,215 @@
+# AFA Mint 21 hardening. Run as root:  bash /root/fix.sh
+if [ "$(id -u)" -ne 0 ]; then echo "Run this as root"; exit 1; fi
+export DEBIAN_FRONTEND=noninteractive
+B=/root/backup-$(date +%H%M%S)
+R=/root/report.txt
+mkdir -p "$B"
+cp -a /etc/pam.d "$B/pam.d"
+cp -a /etc/apache2 "$B/apache2"
+cp -a /etc/sysctl.conf /etc/login.defs "$B/"
+cp -a /etc/lightdm "$B/lightdm" 2>/dev/null
+cp -a /etc/apt/sources.list.d "$B/sources.list.d"
+say(){ echo; echo "=== $* ==="; }
+
+say "1. Software sources"
+SRC=/etc/apt/sources.list.d/official-package-repositories.list
+sed -i -e '$a\' "$SRC"
+addrepo(){ grep -qxF "$1" "$SRC" || echo "$1" >> "$SRC"; }
+addrepo "deb http://archive.ubuntu.com/ubuntu jammy-updates main restricted universe multiverse"
+addrepo "deb http://archive.ubuntu.com/ubuntu jammy-backports main restricted universe multiverse"
+addrepo "deb http://security.ubuntu.com/ubuntu/ jammy-security main restricted universe multiverse"
+apt-get update
+
+say "2. Automatic updates"
+apt-get install -y unattended-upgrades libpam-pwquality
+printf '%s\n' 'APT::Periodic::Update-Package-Lists "1";' 'APT::Periodic::Download-Upgradeable-Packages "1";' 'APT::Periodic::Unattended-Upgrade "1";' 'APT::Periodic::AutocleanInterval "7";' > /etc/apt/apt.conf.d/20auto-upgrades
+[ -f /etc/apt/apt.conf.d/10periodic ] && cp /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/10periodic
+command -v mintupdate-automation >/dev/null && mintupdate-automation upgrade enable
+
+say "3. Password policy"
+setdef(){ if grep -qE "^\s*$1\s" /etc/login.defs; then sed -i -E "s/^\s*$1\s.*/$1 $2/" /etc/login.defs; else echo "$1 $2" >> /etc/login.defs; fi; }
+setdef PASS_MAX_DAYS 90
+setdef PASS_MIN_DAYS 1
+setdef PASS_WARN_AGE 7
+setdef ENCRYPT_METHOD SHA512
+setkv(){ f="$1"; shift; [ -f "$f" ] || return; for kv in "$@"; do k=${kv%%=*}; v=${kv#*=}; sed -i -E "/^\s*#?\s*$k\s*=/d" "$f"; echo "$k = $v" >> "$f"; done; }
+setkv /etc/security/pwquality.conf minlen=12 dcredit=-1 ucredit=-1 lcredit=-1 ocredit=-1 difok=3 dictcheck=1
+setkv /etc/security/faillock.conf deny=5 unlock_time=900 fail_interval=900
+CP=/etc/pam.d/common-password
+CA=/etc/pam.d/common-auth
+PWQ="retry=3 minlen=12 dcredit=-1 ucredit=-1 lcredit=-1 ocredit=-1"
+if grep -q 'pam_pwquality\.so' "$CP"; then
+  sed -i -E "s/^(password\s+requisite\s+pam_pwquality\.so).*/\1 $PWQ/" "$CP"
+elif find /lib /usr/lib -name pam_pwquality.so 2>/dev/null | grep -q .; then
+  sed -i -E "0,/^password.*pam_unix\.so/ s/^(password.*pam_unix\.so.*)/password        requisite                       pam_pwquality.so $PWQ\n\1/" "$CP"
+  grep -qE '^password.*pam_unix\.so.*use_authtok' "$CP" || sed -i -E '/^password.*pam_unix\.so/ s/$/ use_authtok try_first_pass/' "$CP"
+fi
+sed -i -E '/^password.*pam_unix\.so/ s/\s(remember|minlen)=[0-9]+//g' "$CP"
+sed -i -E '/^password.*pam_unix\.so/ s/$/ remember=5 minlen=12/' "$CP"
+sed -i -E '/^password.*pam_unix\.so/ s/\b(md5|bigcrypt)\b/yescrypt/' "$CP"
+touch /etc/security/opasswd; chmod 600 /etc/security/opasswd
+sed -i -E 's/\s+nullok(_secure)?//g' "$CA"
+UNIX='^auth\s+\[success=1 default=ignore\]\s+pam_unix\.so'
+if grep -q pam_faillock "$CA"; then
+  echo "Lockout policy already present"
+elif find /lib /usr/lib -name pam_faillock.so 2>/dev/null | grep -q . && grep -qE "$UNIX" "$CA"; then
+  sed -i -E "/$UNIX/ i auth    required                        pam_faillock.so preauth silent audit deny=5 unlock_time=900" "$CA"
+  sed -i -E "/$UNIX/ a auth    [default=die]                   pam_faillock.so authfail audit deny=5 unlock_time=900" "$CA"
+  sed -i -E 's/^(auth\s+)\[success=1 default=ignore\](\s+pam_unix\.so)/\1[success=2 default=ignore]\2/' "$CA"
+  grep -q pam_faillock /etc/pam.d/common-account || echo "account required                        pam_faillock.so" >> /etc/pam.d/common-account
+  echo "Lockout policy added"
+else
+  echo "SKIPPED lockout policy: common-auth has an unexpected layout"
+fi
+
+say "4. File permissions"
+chown root:shadow /etc/shadow /etc/gshadow; chmod 640 /etc/shadow /etc/gshadow
+chown root:root /etc/passwd /etc/group; chmod 644 /etc/passwd /etc/group
+chmod 440 /etc/sudoers
+
+say "5. Kernel settings"
+S=/etc/sysctl.conf
+while read -r k v; do
+  [ -n "$k" ] || continue
+  sed -i -E "/^\s*#?\s*${k//./\\.}\s*=/d" "$S"
+  echo "$k = $v" >> "$S"
+  sysctl -q -w "$k=$v" 2>/dev/null
+done << 'SYSCTL'
+net.ipv4.tcp_syncookies 1
+net.ipv4.ip_forward 0
+net.ipv4.conf.all.accept_redirects 0
+net.ipv4.conf.default.accept_redirects 0
+net.ipv4.conf.all.send_redirects 0
+net.ipv4.conf.default.send_redirects 0
+net.ipv4.conf.all.accept_source_route 0
+net.ipv4.conf.default.accept_source_route 0
+net.ipv4.conf.all.rp_filter 1
+net.ipv4.conf.default.rp_filter 1
+net.ipv4.conf.all.log_martians 1
+net.ipv4.icmp_echo_ignore_broadcasts 1
+net.ipv4.icmp_ignore_bogus_error_responses 1
+net.ipv4.tcp_rfc1337 1
+net.ipv6.conf.all.accept_redirects 0
+net.ipv6.conf.default.accept_redirects 0
+net.ipv6.conf.all.accept_source_route 0
+kernel.randomize_va_space 2
+kernel.dmesg_restrict 1
+kernel.kptr_restrict 2
+kernel.sysrq 0
+kernel.yama.ptrace_scope 1
+fs.suid_dumpable 0
+fs.protected_hardlinks 1
+fs.protected_symlinks 1
+SYSCTL
+sysctl -p >/dev/null 2>&1
+
+say "6. Apache"
+apok(){ apache2ctl configtest 2>&1 | grep -q 'Syntax OK'; }
+SEC=/etc/apache2/conf-available/security.conf
+touch "$SEC"
+sed -i -E '/^\s*(ServerTokens|ServerSignature|TraceEnable)\s/d' "$SEC" /etc/apache2/apache2.conf
+printf '%s\n' 'ServerTokens Prod' 'ServerSignature Off' 'TraceEnable Off' >> "$SEC"
+a2enconf -q security >/dev/null 2>&1
+for f in /etc/apache2/apache2.conf /etc/apache2/sites-available/*.conf /etc/apache2/conf-available/*.conf; do
+  [ -f "$f" ] || continue
+  sed -i -E '/^\s*Options\s/ s/\s[+]?Indexes\b//g' "$f"
+  sed -i -E 's/^(\s*)Options\s*$/\1Options None/' "$f"
+done
+for ini in /etc/php/*/apache2/php.ini; do
+  [ -f "$ini" ] || continue
+  sed -i -E 's/^\s*;?\s*expose_php\s*=.*/expose_php = Off/; s/^\s*;?\s*allow_url_include\s*=.*/allow_url_include = Off/; s/^\s*;?\s*display_errors\s*=.*/display_errors = Off/' "$ini"
+done
+if apok; then
+  cp -a /etc/apache2 "$B/apache2-step1"
+  a2dismod -q -f autoindex status userdir >/dev/null 2>&1
+  if apok; then echo "Apache hardened"; else echo "Module change broke config, undoing it"; rm -rf /etc/apache2; cp -a "$B/apache2-step1" /etc/apache2; fi
+else
+  echo "Apache edits broke config, restoring original"; rm -rf /etc/apache2; cp -a "$B/apache2" /etc/apache2
+fi
+systemctl restart apache2
+sleep 2
+if wget -q --spider --timeout=10 http://wiki.arcfoundry.local; then echo "Wiki responds OK"; else echo "WARNING: wiki did not respond, check it in the browser"; fi
+
+say "7. Login screen"
+for f in /etc/lightdm/lightdm.conf /etc/lightdm/lightdm.conf.d/*.conf; do
+  [ -f "$f" ] && sed -i -E '/^\s*(allow-guest|greeter-hide-users|greeter-show-manual-login)\s*=/d' "$f"
+done
+L=/etc/lightdm/lightdm.conf
+touch "$L"
+grep -q '^\[Seat:\*\]' "$L" || echo '[Seat:*]' >> "$L"
+for l in greeter-show-manual-login=true greeter-hide-users=true allow-guest=false; do sed -i "/^\[Seat:\*\]/a $l" "$L"; done
+
+say "8. Chromium as default browser"
+apt-get install -y chromium || apt-get install -y chromium-browser
+D=$(ls /usr/share/applications 2>/dev/null | grep -i '^chromium.*\.desktop$' | head -n1)
+setbrowser(){
+  f="$1"
+  [ -s "$f" ] || echo '[Default Applications]' > "$f"
+  grep -q '^\[Default Applications\]' "$f" || sed -i '1i [Default Applications]' "$f"
+  sed -i -E '/^(x-scheme-handler\/https?|text\/html)=/d' "$f"
+  for k in text/html x-scheme-handler/http x-scheme-handler/https; do sed -i "/^\[Default Applications\]/a $k=$D" "$f"; done
+}
+if [ -n "$D" ]; then
+  CB=$(command -v chromium || command -v chromium-browser)
+  update-alternatives --set x-www-browser "$CB" 2>/dev/null
+  update-alternatives --set gnome-www-browser "$CB" 2>/dev/null
+  setbrowser /etc/xdg/mimeapps.list
+  for h in /home/*; do
+    u=${h##*/}; id "$u" >/dev/null 2>&1 || continue
+    g=$(id -gn "$u")
+    install -d -o "$u" -g "$g" "$h/.config"
+    setbrowser "$h/.config/mimeapps.list"
+    chown "$u:$g" "$h/.config/mimeapps.list"
+  done
+  echo "Default browser set to $D"
+else
+  echo "WARNING: Chromium did not install"
+fi
+
+say "9. Writing report"
+{
+echo "##### REPORT $(date) #####"
+echo "--- sources ---"; grep -v '^#' "$SRC" | grep .
+echo "--- upgradable packages ---"; apt list --upgradable 2>/dev/null | wc -l
+echo "--- suspicious packages ---"
+dpkg -l | awk '/^ii/{print $2}' | grep -Ei '^(john|hydra|nmap|zenmap|wireshark|tshark|ophcrack|aircrack|nikto|sqlmap|hashcat|medusa|ettercap|kismet|dsniff|netcat|ncat|socat|tcpdump|fcrackzip|crack|pdfcrack|rarcrack|dirb|gobuster|wfuzz|hping|masscan|yersinia|reaver|bettercap|metasploit|chntpw|telnet|inetutils|rsh|vsftpd|proftpd|pure-ftpd|tftp|samba|nfs-kernel|nginx|lighttpd|snmp|nagios|zabbix|salt|puppet|ansible|cockpit|webmin|munin|x11vnc|tightvnc|tigervnc|vino|remmina|transmission|deluge|qbittorrent|rtorrent|ktorrent|amule|frostwire|nicotine|bind9|dnsmasq|postfix|exim|dovecot|sendmail|minetest|freeciv|wesnoth|openarena|0ad|supertux|aisleriot|gnome-mines|gnome-sudoku|gnome-mahjongg|nethack|steam|mysql|mariadb|postgresql|docker|rpcbind|tor$|proxychains|macchanger|wifite|p0f|irssi|hexchat|endless-sky|gameconqueror|manaplus|pyrit|php|libapache2)'
+echo "--- audio/video files ---"
+find /home /root /srv /opt /var/www /tmp /var/tmp -xdev -type f \( -iname '*.mp3' -o -iname '*.mp4' -o -iname '*.m4a' -o -iname '*.mkv' -o -iname '*.avi' -o -iname '*.mov' -o -iname '*.wav' -o -iname '*.ogg' -o -iname '*.flac' -o -iname '*.wmv' -o -iname '*.webm' -o -iname '*.aac' \) 2>/dev/null | head -n 60
+echo "--- non-hidden files in home folders ---"
+find /home -xdev -type f -not -path '*/.*' 2>/dev/null | head -n 80
+echo "--- sudoers active lines ---"; grep -rvE '^\s*(#|$)' /etc/sudoers /etc/sudoers.d 2>/dev/null
+echo "--- privileged groups ---"; getent group root adm shadow disk sudo lxd docker lpadmin
+echo "--- system accounts with a shell ---"; awk -F: '$3<1000 && $7 ~ /(bash|sh|zsh)$/ {print $1": "$7}' /etc/passwd
+echo "--- hosts ---"; grep -v '^#' /etc/hosts | grep .
+echo "--- listeners ---"; ss -tulnpH | awk '{print $1,$5,$7}'
+echo "--- custom systemd units ---"; find /etc/systemd/system -maxdepth 1 -type f \( -name '*.service' -o -name '*.timer' \)
+echo "--- enabled services ---"; systemctl list-unit-files --state=enabled --type=service --no-legend | awk '{print $1}' | tr '\n' ' '; echo
+echo "--- unusual SUID files ---"
+find / -xdev -perm -4000 -type f 2>/dev/null | grep -vE '/(sudo|su|passwd|chsh|chfn|gpasswd|newgrp|mount|umount|fusermount3|fusermount|pkexec|pppd|ssh-keysign|dbus-daemon-launch-helper|polkit-agent-helper-1|chrome-sandbox|Xorg\.wrap|snap-confine|ntfs-3g|vmware-user-suid-wrapper|unix_chkpwd|at|mount\.nfs|mount\.cifs|bwrap|ping)$'
+echo "--- file capabilities ---"; getcap -r /usr /opt /home 2>/dev/null
+echo "--- world-writable in /etc and /var/www ---"; find /etc /var/www -xdev \( -type f -o -type d \) -perm -0002 2>/dev/null | head -n 20
+echo "--- authorized_keys ---"; find /home /root -name 'authorized_keys*' 2>/dev/null
+echo "--- rc.local and ld.so.preload ---"; cat /etc/rc.local /etc/ld.so.preload 2>/dev/null
+echo "--- apache ---"
+grep -E 'APACHE_RUN_(USER|GROUP)=' /etc/apache2/envvars
+apache2ctl -S 2>&1 | head -n 12
+ls /etc/apache2/mods-enabled | tr '\n' ' '; echo
+for d in $(grep -rhE '^\s*DocumentRoot' /etc/apache2/sites-enabled | awk '{print $2}' | tr -d '"' | sort -u); do echo "docroot $d:"; ls -la "$d" | head -n 40; done
+echo "--- odd files in /var/www ---"
+find /var/www -xdev -type f \( -name '*.php' -o -name '*.sh' -o -name '*.py' -o -name '*.cgi' -o -name '*.pl' -o -name '*.bak' -o -name '*.sql' -o -name '*.zip' -o -name '*.tar*' -o -name '.*' \) 2>/dev/null | head -n 40
+echo "--- possible web shells ---"
+grep -rIlE 'eval\(|base64_decode|shell_exec|passthru|system\(|proc_open|popen\(' /var/www 2>/dev/null | head -n 20
+echo "--- lightdm ---"; grep -rhE 'guest|autologin|hide-users|manual-login' /etc/lightdm 2>/dev/null
+echo "--- PAM ---"; grep -v '^#' "$CA" "$CP" /etc/pam.d/common-account | grep -E ':.+'
+echo "--- firewall ---"; ufw status | head -n 12
+} > "$R" 2>&1
+echo
+echo "REPORT READY: /root/report.txt"
+echo "If sudo stops working, restore PAM with:  cp -a $B/pam.d/. /etc/pam.d/"
+
+say "10. Installing updates (slow, leave it running)"
+apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
+systemctl restart apache2
+if wget -q --spider --timeout=10 http://wiki.arcfoundry.local; then echo "Wiki responds OK after updates"; else echo "WARNING: wiki did not respond after updates"; fi
+echo
+echo "ALL DONE. Paste /root/report.txt to Claude, then reboot when convenient."
