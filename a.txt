@@ -1,0 +1,108 @@
+# AFA Mint 21 hardening, part 2. Run as root:  sudo bash finish.sh
+if [ "$(id -u)" -ne 0 ]; then echo "Run this with sudo"; exit 1; fi
+export DEBIAN_FRONTEND=noninteractive
+export LC_ALL=C
+B=/root/backup2-$(date +%H%M%S)
+R=/root/report2.txt
+mkdir -p "$B"
+cp -a /etc/group /etc/passwd /etc/shadow "$B/"
+say(){ echo; echo "=== $* ==="; }
+ADMINS="pparker tstark ppotts hhogan nfury cxavier rrichards"
+USERS="bbanner swilson sstrange slang cdanvers elensherr ssummers hmccoy kwagner rlebeau sstorm jstorm clang"
+
+say "1. Admin group memberships"
+for g in sudo adm lpadmin; do
+  for m in $(getent group "$g" | cut -d: -f4 | tr ',' ' '); do
+    case " $ADMINS syslog " in
+      *" $m "*) ;;
+      *) gpasswd -d "$m" "$g" ;;
+    esac
+  done
+done
+
+say "2. Planted root SSH key"
+rm -fv /root/.ssh/authorized_keys
+
+say "3. Prohibited software"
+for p in aisleriot chntpw transmission-gtk transmission-common hexchat hexchat-common; do
+  dpkg -s "$p" >/dev/null 2>&1 || continue
+  if apt-get -s purge "$p" 2>/dev/null | grep -qE '^(Remv|Purg) (apache2|lightdm|chromium|ufw|cinnamon|mint-meta|slick-greeter)'; then
+    echo "SKIPPED $p (removing it would take something important with it)"
+  else
+    apt-get -y purge "$p" >/dev/null 2>&1 && echo "Removed $p"
+  fi
+done
+rm -f /home/*/Desktop/sol.desktop
+
+say "4. Home folder permissions"
+for u in $ADMINS $USERS; do [ -d "/home/$u" ] && chmod 750 "/home/$u"; done
+echo "Home folders set to 750"
+
+say "5. Audit logging"
+apt-get install -y auditd >/dev/null 2>&1
+systemctl enable --now auditd >/dev/null 2>&1 && echo "auditd is running"
+
+say "6. Writing report"
+MEDIA="-iname *.mp3 -o -iname *.mp4 -o -iname *.mkv -o -iname *.avi -o -iname *.mov -o -iname *.flac -o -iname *.m4a -o -iname *.wmv -o -iname *.webm"
+{
+echo "##### REPORT 2 $(date) #####"
+echo "--- site config ---"
+cat /etc/apache2/sites-enabled/*.conf 2>/dev/null | grep -vE '^\s*(#|$)'
+echo "--- apache2.conf active lines ---"
+grep -vE '^\s*(#|$)' /etc/apache2/apache2.conf
+echo "--- conf-enabled and ports ---"
+ls /etc/apache2/conf-enabled | tr '\n' ' '; echo
+grep -vE '^\s*(#|$)' /etc/apache2/ports.conf
+for d in $(cat /etc/apache2/sites-enabled/*.conf 2>/dev/null | awk 'tolower($1)=="documentroot"{print $2}' | tr -d '"' | sort -u); do
+  echo "--- docroot $d ---"
+  ls -la "$d" | head -n 30
+  echo "file count: $(find "$d" -type f | wc -l)"
+  echo "non-web files:"
+  find "$d" -type f -not \( -iname '*.html' -o -iname '*.css' -o -iname '*.js' -o -iname '*.png' -o -iname '*.jpg' -o -iname '*.svg' -o -iname '*.ico' -o -iname '*.woff*' \) | head -n 40
+  echo "hidden or world-writable:"
+  find "$d" -mindepth 1 \( -name '.*' -o -perm -0002 \) | head -n 20
+  echo "not owned by root or www-data:"
+  find "$d" -not -user root -not -user www-data | head -n 10
+done
+echo "--- packages installed before today (newest last) ---"
+zgrep -h " install " /var/log/dpkg.log* 2>/dev/null | grep -v '^2026-12-1[34]' | sort | awk '{print $1,$4}' | tail -n 120
+echo "--- programs and units not owned by any package ---"
+cat /var/lib/dpkg/info/*.list | sed -E 's#^/(bin|sbin|lib)/#/usr/\1/#' | sort -u > "$B/owned"
+find /usr/bin /usr/sbin /usr/libexec /usr/lib/systemd/system /etc/systemd/system /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/init.d /etc/profile.d /etc/xdg/autostart -xdev -type f 2>/dev/null | sort -u | comm -23 - "$B/owned" | head -n 60
+echo "--- /usr/local, /opt, /srv ---"
+find /usr/local /opt /srv -xdev -mindepth 1 -maxdepth 3 -not -path '/opt/CyberPatriot/*' 2>/dev/null | head -n 40
+echo "--- /etc files changed by the image author ---"
+find /etc -xdev -type f -newerct '2025-01-01' -not -newerct '2026-12-13' -not -path '/etc/ssl/*' -not -path '/etc/alternatives/*' -not -path '/etc/apache2/mods-*' -not -path '/etc/fonts/*' -not -path '/etc/rc?.d/*' 2>/dev/null | head -n 120
+echo "--- home and root files changed by the image author ---"
+find /home /root -xdev -type f -newerct '2025-01-01' -not -newerct '2026-12-13' -not -path '*/.cache/*' -not -path '*/.mozilla/*' -not -path '*/.config/*' -not -path '*/.local/share/*' -not -path '/root/backup*' -not -name '.bashrc' -not -name '.profile' -not -name '.bash_logout' -not -name '.gtkrc*' 2>/dev/null | head -n 100
+echo "--- shell startup files that differ from the default ---"
+for h in /home/* /root; do
+  for f in .bashrc .profile .bash_logout; do
+    if [ -f "$h/$f" ] && [ -f "/etc/skel/$f" ]; then cmp -s "$h/$f" "/etc/skel/$f" || echo "$h/$f"; fi
+  done
+done
+echo "--- media anywhere on disk ---"
+set -f
+find / -xdev -type f \( $MEDIA \) -not -path '/usr/lib/python*' 2>/dev/null | head -n 40
+set +f
+echo "--- large files outside system folders ---"
+find / -xdev -type f -size +15M -not -path '/usr/*' -not -path '/var/lib/*' -not -path '/var/cache/*' -not -path '/var/log/*' -not -path '/boot/*' -not -path '/opt/CyberPatriot/*' -not -path '*/.cache/*' -not -path '/root/backup*' -not -name 'swapfile' 2>/dev/null | head -n 20
+echo "--- accounts ---"
+awk -F: '$3>=1000 && $3<60000 {print $1, $3, $4, $6, $7}' /etc/passwd
+echo "--- password hash types ---"
+awk -F: 'length($2)>3 {print $1, substr($2,1,3)}' /etc/shadow
+echo "--- groups with members ---"
+awk -F: 'length($4)>0 {print $1": "$4}' /etc/group
+echo "--- timers ---"
+systemctl list-timers --all --no-legend --no-pager | awk '{print $(NF-1), $NF}' | head -n 25
+echo "--- sudoers now ---"
+grep -rvE '^\s*(#|$)' /etc/sudoers /etc/sudoers.d 2>/dev/null
+echo "--- password status ---"
+passwd -S -a | grep -v ' L '
+echo "--- reboot needed ---"
+if [ -f /var/run/reboot-required ]; then echo yes; else echo no; fi
+} > "$R" 2>&1
+cat "$R"
+echo
+echo "ALL DONE. Copy everything from the REPORT 2 line down and paste it to Claude,"
+echo "along with a screenshot of the Scoring Report. Do not reboot yet."
