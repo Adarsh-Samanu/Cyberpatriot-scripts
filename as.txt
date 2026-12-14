@@ -1,0 +1,103 @@
+# AFA Mint 21 hardening, part 3. Run as root:  bash a.txt   (or sudo bash a.txt)
+if [ "$(id -u)" -ne 0 ]; then echo "Run this as root"; exit 1; fi
+export DEBIAN_FRONTEND=noninteractive
+export LC_ALL=C
+B=/root/backup3-$(date +%H%M%S)
+R=/root/report3.txt
+mkdir -p "$B"
+cp -a /etc/sysctl.d "$B/sysctl.d"
+say(){ echo; echo "=== $* ==="; }
+safepurge(){
+  dpkg -s "$1" >/dev/null 2>&1 || return
+  if apt-get -s purge "$1" 2>/dev/null | grep -qE '^(Remv|Purg) (apache2|lightdm|chromium|ufw|cinnamon|mint-meta|slick-greeter|network-manager|ubuntu-minimal)'; then
+    echo "SKIPPED $1 (removing it would take something important with it)"
+  else
+    apt-get -y purge "$1" >/dev/null 2>&1 && echo "Removed $1"
+  fi
+}
+
+say "1. Accounts file exposed in the web folder"
+F=/var/www/afa/docs/handover/portal-accounts.txt
+if [ -f "$F" ]; then
+  cp -a "$F" "$B/portal-accounts.txt"
+  mv "$F" /root/portal-accounts.txt && echo "Moved it to /root/portal-accounts.txt"
+else
+  echo "Already gone"
+fi
+
+say "2. Prohibited software"
+BAD='cupp|crunch|cewl|hashid|john|john-data|hydra|hydra-gtk|nmap|nmap-common|zenmap|ncat|ndiff|wireshark|wireshark-qt|wireshark-gtk|wireshark-common|tshark|ophcrack|ophcrack-cli|aircrack-ng|nikto|sqlmap|hashcat|hashcat-data|medusa|ettercap-common|ettercap-graphical|ettercap-text-only|kismet|dsniff|fcrackzip|pdfcrack|rarcrack|sucrack|crack|crack-md5|dirb|gobuster|wfuzz|hping3|masscan|yersinia|reaver|bettercap|nbtscan|arp-scan|netdiscover|weplab|pyrit|mdk3|mdk4|wifite|pixiewps|bully|cowpatty|macchanger|proxychains|proxychains4|tor|torsocks|sslstrip|driftnet|p0f|python3-scapy|dnsenum|dnsrecon|fierce|theharvester|recon-ng|whatweb|wpscan|skipfish|commix|beef-xss|armitage|metasploit-framework|exploitdb|steghide|chntpw|aisleriot|gnome-mines|gnome-sudoku|gnome-mahjongg|gnome-chess|gnome-nibbles|gnome-robots|gnome-klotski|gnome-tetravex|gnome-taquin|quadrapassel|four-in-a-row|five-or-more|swell-foop|lightsoff|iagno|tali|hitori|freeciv|freeciv-client-gtk3|freeciv-server|wesnoth|supertux|supertuxkart|minetest|0ad|openarena|nethack-console|nethack-x11|frozen-bubble|pingus|kpat|deluge|deluge-gtk|deluged|qbittorrent|qbittorrent-nox|rtorrent|ktorrent|amule|frostwire|nicotine|transmission-gtk|transmission-common|transmission-cli|transmission-daemon|hexchat|hexchat-common|vsftpd|proftpd-basic|proftpd-core|pure-ftpd|tftpd-hpa|atftpd|telnetd|inetutils-telnetd|rsh-server|rsh-redone-server|nis|samba|nfs-kernel-server|snmpd|nginx|nginx-core|nginx-common|nginx-full|nginx-light|lighttpd|bind9|dovecot-core|postfix|exim4|exim4-daemon-light|x11vnc|tightvncserver|tigervnc-standalone-server|tigervnc-scraping-server|vino|webmin|cockpit|cockpit-ws|zabbix-agent|nagios-nrpe-server|munin-node|salt-minion|puppet|puppet-agent|xrdp|xorgxrdp|squid|squid-common|openssh-server'
+FOUND=$(dpkg-query -W -f '${Package} ${db:Status-Abbrev}\n' 2>/dev/null | awk '$2 ~ /^ii/ {print $1}' | grep -E "^($BAD)$")
+if [ -z "$FOUND" ]; then echo "None of the known tools are installed"; fi
+for p in $FOUND; do safepurge "$p"; done
+
+say "3. Kernel settings files"
+grep -vE '^\s*(#|$)' /etc/sysctl.d/10-kernel-hardening.conf /etc/sysctl.d/10-network-security.conf > "$B/sysctl-before.txt" 2>&1
+while read -r k v; do
+  [ -n "$k" ] || continue
+  for f in /etc/sysctl.d/*.conf; do
+    [ -L "$f" ] && continue
+    [ -f "$f" ] || continue
+    sed -i -E "s|^\s*${k//./\\.}\s*=.*|$k = $v|" "$f"
+  done
+done << 'SYSCTL'
+net.ipv4.tcp_syncookies 1
+net.ipv4.ip_forward 0
+net.ipv4.conf.all.accept_redirects 0
+net.ipv4.conf.default.accept_redirects 0
+net.ipv4.conf.all.send_redirects 0
+net.ipv4.conf.default.send_redirects 0
+net.ipv4.conf.all.accept_source_route 0
+net.ipv4.conf.default.accept_source_route 0
+net.ipv4.conf.all.rp_filter 1
+net.ipv4.conf.default.rp_filter 1
+net.ipv4.conf.all.log_martians 1
+net.ipv4.icmp_echo_ignore_broadcasts 1
+net.ipv6.conf.all.accept_redirects 0
+net.ipv6.conf.default.accept_redirects 0
+kernel.randomize_va_space 2
+kernel.dmesg_restrict 1
+kernel.kptr_restrict 2
+kernel.sysrq 0
+kernel.yama.ptrace_scope 1
+fs.suid_dumpable 0
+fs.protected_hardlinks 1
+fs.protected_symlinks 1
+SYSCTL
+sysctl --system >/dev/null 2>&1
+echo "Kernel settings files aligned"
+
+say "4. Leftover group membership"
+gpasswd -d rlebeau sambashare 2>/dev/null
+
+say "5. Wiki check"
+systemctl is-active apache2
+if wget -q --spider --timeout=10 http://wiki.arcfoundry.local; then echo "Wiki responds OK"; else echo "WARNING: wiki did not respond"; fi
+
+say "6. Writing report"
+{
+echo "##### REPORT 3 $(date) #####"
+echo "--- accounts file that was in the web folder (first 30 lines) ---"
+head -n 30 /root/portal-accounts.txt 2>/dev/null
+echo "--- wiki pages that mention that file ---"
+grep -rl 'portal-accounts' /var/www/afa 2>/dev/null
+echo "--- all wiki files ---"
+find /var/www -type f 2>/dev/null
+echo "--- kernel settings files before this script ---"
+cat "$B/sysctl-before.txt"
+echo "--- live kernel values ---"
+sysctl net.ipv4.tcp_syncookies net.ipv4.ip_forward net.ipv4.conf.all.rp_filter net.ipv4.conf.all.accept_redirects kernel.randomize_va_space kernel.dmesg_restrict kernel.kptr_restrict 2>&1
+echo "--- packages installed by the image author, by date ---"
+find /var/lib/dpkg/info -name '*.list' -newermt '2025-01-01' -not -newermt '2026-12-13' -printf '%TY-%Tm-%Td %f\n' | sort | sed 's/\.list$//' | tail -n 150
+echo "--- more audio and video types ---"
+find / -xdev -type f \( -iname '*.ogg' -o -iname '*.wav' -o -iname '*.mpg' -o -iname '*.mpeg' -o -iname '*.wma' -o -iname '*.m4v' -o -iname '*.opus' -o -iname '*.aac' -o -iname '*.3gp' -o -iname '*.flv' \) -not -path '/usr/share/sounds/*' -not -path '/usr/lib/*' -not -path '/opt/CyberPatriot/*' 2>/dev/null | head -n 40
+echo "--- pictures and documents outside the usual places ---"
+find /home /root /srv /var/www /tmp /var/tmp /opt -xdev -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.gif' -o -iname '*.pdf' -o -iname '*.zip' -o -iname '*.tar*' -o -iname '*.7z' -o -iname '*.rar' \) -not -path '*/.cache/*' -not -path '*/.config/*' -not -path '/opt/CyberPatriot/*' -not -path '/root/backup*' 2>/dev/null | head -n 40
+echo "--- listeners ---"
+ss -tulnpH | awk '{print $1,$5,$7}'
+echo "--- reboot needed ---"
+if [ -f /var/run/reboot-required ]; then echo yes; else echo no; fi
+} > "$R" 2>&1
+cat "$R"
+echo
+echo "ALL DONE. Copy from the REPORT 3 line down and paste it to Claude with the Scoring Report."
